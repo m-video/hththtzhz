@@ -1,84 +1,107 @@
-# Firmware builder container
+# Version 2 Partition Table
 
-This image builds one board configuration. The caller selects the board
-directory, board name, UI language, and ESP-SR wake-word model. The builder
-derives the OTA-reported board type from the selected board's `config.json`.
+This version introduces significant improvements over v1 by adding an `assets` partition to support network-loadable content and optimizing partition layouts for different flash sizes.
 
-## Build the image
+## Key Changes from v1
 
-```bash
-docker build \
-  --platform linux/arm64 \
-  --build-arg FIRMWARE_SOURCE_REVISION="$(git rev-parse HEAD)" \
-  -f docker/firmware-builder/Dockerfile \
-  -t xiaozhi/firmware-builder:idf61-arm64 .
-```
+### Major Improvements
+1. **Added Assets Partition**: New `assets` partition for network-loadable content
+2. **Replaced Model Partition**: The old `model` partition (960KB) is replaced with a larger `assets` partition
+3. **Optimized App Partitions**: Reduced application partition sizes to accommodate assets
+4. **Enhanced Flexibility**: Support for dynamic content updates without reflashing
 
-The base image defaults to `espressif/idf:release-v6.1`.
+### Assets Partition Features
+The `assets` partition stores:
+- **Wake word models**: Customizable wake word models that can be loaded from the network
+- **Theme files**: Complete theming system including:
+  - Fonts (text and icon fonts)
+  - Audio effects and sound files
+  - Background images and UI elements
+  - Custom emoji packs
+  - Language configuration files
+- **Dynamic Content**: All content can be updated over-the-air via HTTP downloads
 
-`scripts/build.py` configures the target, generated sdkconfig defaults, and
-board name in one `idf.py reconfigure` call. Component Manager resolves and
-populates `managed_components` during that step, so each fresh ECI source clone
-must have outbound network access.
+## Partition Layout Comparison
 
-## Run one build
+### v1 Layout (16MB)
+- `nvs`: 16KB (non-volatile storage)
+- `otadata`: 8KB (OTA data)
+- `phy_init`: 4KB (PHY initialization data)
+- `model`: 960KB (model storage - fixed content)
+- `ota_0`: 6MB (application partition 0)
+- `ota_1`: 6MB (application partition 1)
 
-```bash
-docker run --rm --platform linux/arm64 \
-  -e FIRMWARE_BOARD_DIR=xmini/c3 \
-  -e FIRMWARE_BOARD_NAME=xmini-c3 \
-  -e FIRMWARE_LANGUAGE=zh-CN \
-  -e FIRMWARE_WAKE_WORD=nihaoxiaozhi \
-  -v "$PWD/output:/output" \
-  xiaozhi/firmware-builder:idf61-arm64
-```
+### v2 Layout (16MB)
+- `nvs`: 16KB (non-volatile storage)
+- `otadata`: 8KB (OTA data)
+- `phy_init`: 4KB (PHY initialization data)
+- `ota_0`: 4MB (application partition 0)
+- `ota_1`: 4MB (application partition 1)
+- `assets`: 8MB (network-loadable assets)
 
-The board fields intentionally follow `main/boards/**/config.json`:
+## Available Configurations
 
-- `board_dir` is the path relative to `main/boards` and is passed as the
-  positional argument to `scripts/build.py`;
-- `board_type` is derived from the top-level `type` reported by the firmware
-  to OTA; callers do not supply it;
-- `board_name` is the selected `builds[].name` and is passed to
-  `scripts/build.py --name`.
+### 8MB Flash Devices (`8m.csv`)
+- `nvs`: 16KB
+- `otadata`: 8KB
+- `phy_init`: 4KB
+- `ota_0`: 3MB
+- `ota_1`: 3MB
+- `assets`: 2MB
 
-The builder validates `board_dir` and `board_name` against the checked-out
-source and records the derived `board_type` before starting a build.
+### 16MB Flash Devices (`16m.csv`) - Standard
+- `nvs`: 16KB
+- `otadata`: 8KB
+- `phy_init`: 4KB
+- `ota_0`: 4MB
+- `ota_1`: 4MB
+- `assets`: 8MB
 
-Each successful job writes:
+### 16MB Flash Devices (`16m_c3.csv`) - ESP32-C3 Optimized
+- `nvs`: 16KB
+- `otadata`: 8KB
+- `phy_init`: 4KB
+- `ota_0`: 4MB
+- `ota_1`: 4MB
+- `assets`: 4MB (4000K - limited by available mmap pages)
 
-- `xiaozhi.bin`: application/OTA image;
-- `merged-binary.bin`: full flash image;
-- `build.log`: complete compiler output;
-- `manifest.json`: inputs, tool versions, source revision, sizes, and SHA-256
-  checksums.
+### 32MB Flash Devices (`32m.csv`)
+- `nvsfactory`: 200KB
+- `nvs`: 840KB
+- `otadata`: 8KB
+- `phy_init`: 4KB
+- `ota_0`: 4MB
+- `ota_1`: 4MB
+- `assets`: 16MB
 
-To upload the job output to an HTTP artifact receiver, also pass:
+## Benefits
 
-```text
-FIRMWARE_UPLOAD_URL=https://example.com/api/firmware-builds
-FIRMWARE_UPLOAD_TOKEN=<upload-token>
-FIRMWARE_JOB_ID=<unique-safe-job-id>
-```
+1. **Dynamic Content Management**: Users can download and update wake word models, themes, and other assets without reflashing the device
+2. **Reduced App Size**: Application partitions are optimized, allowing more space for dynamic content
+3. **Enhanced Customization**: Support for custom themes, wake words, and language packs enhances user experience
+4. **Network Flexibility**: Assets can be updated independently of the main application firmware
+5. **Better Resource Utilization**: Efficient use of flash memory with configurable asset storage
+6. **OTA Asset Updates**: Assets can be updated over-the-air via HTTP downloads
 
-The builder sends an authenticated HTTP `PUT` for the two firmware images,
-`build.log`, and `manifest.json` to
-`<upload-url>/<job-id>/artifacts/<filename>`. The manifest is uploaded last so
-consumers do not observe a completed job before its other objects are available.
-Transient connection, timeout, throttling, and server errors are retried up to
-four times with exponential backoff; authentication and other permanent errors
-fail immediately. Storage credentials and provider details remain entirely on
-the receiving service.
+## Technical Details
 
-Use a unique empty output directory for each job. In ECI, pass the same inputs
-as container environment variables and let the receiver persist the output
-after the process exits.
+- **Partition Type**: Assets partition uses `spiffs` subtype for SPIFFS filesystem compatibility
+- **Memory Mapping**: Assets are memory-mapped for efficient access during runtime
+- **Checksum Validation**: Built-in integrity checking ensures asset data validity
+- **Progressive Download**: Assets can be downloaded progressively with progress tracking
+- **Fallback Support**: Graceful fallback to default assets if network updates fail
 
-ESP-IDF uses Ninja, which automatically builds in parallel using the CPUs
-visible to the container. Allocate at least 8 vCPUs to an ECI build job when
-build latency is more important than compute cost; forcing a fixed `-j` value is
-unnecessary and can oversubscribe smaller instances.
+## Migration from v1
 
-The production image targets `linux/arm64`. Create the ECI container group with
-`CpuArchitecture=ARM64`, `Cpu=8`, and a memory size selected for the requested
-board. The image architecture and ECI architecture must match.
+When upgrading from v1 to v2:
+1. **Backup Important Data**: Ensure any important data in the old `model` partition is backed up
+2. **Flash New Partition Table**: Use the appropriate v2 partition table for your flash size
+3. **Download Assets**: The device will automatically download required assets on first boot
+4. **Verify Functionality**: Ensure all features work correctly with the new partition layout
+
+## Usage Notes
+
+- The `assets` partition size varies by configuration to optimize for different flash sizes
+- ESP32-C3 devices use a smaller assets partition (4MB) due to limited available mmap pages in the system
+- 32MB devices get the largest assets partition (16MB) for maximum content storage
+- All partition tables maintain proper alignment for optimal flash performance 
